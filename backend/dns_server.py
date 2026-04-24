@@ -1,0 +1,194 @@
+import socket
+import struct
+import threading
+from typing import List, Dict, Tuple
+from config import FilterConfig
+
+
+class DNSServer:
+    def __init__(self, port: int = 53, config: FilterConfig = None):
+        self.port = port
+        self.config = config or FilterConfig()
+        self.running = False
+        self.server_socket = None
+        self.stats = {'queries': 0, 'blocked': 0}
+
+    def parse_dns_query(self, data: bytes) -> Tuple[str, int]:
+        """
+        解析DNS查询报文，返回查询的域名和类型
+        """
+        transaction_id = data[0:2]
+        flags = data[2:4]
+        
+        pos = 12
+        qname = b''
+        while True:
+            length = data[pos]
+            if length == 0:
+                pos += 1
+                break
+            pos += 1
+            qname += data[pos:pos+length] + b'.'
+            pos += length
+        
+        qtype = struct.unpack('!H', data[pos:pos+2])[0]
+        pos += 2
+        qclass = struct.unpack('!H', data[pos:pos+2])[0]
+        
+        domain = qname.decode('utf-8').rstrip('.')
+        return domain, qtype
+
+    def should_block(self, domain: str) -> bool:
+        """
+        检查域名是否应该被屏蔽
+        域名匹配规则：
+        1. 精确匹配或子域名匹配（大小写不敏感）
+        2. 关键词匹配（大小写不敏感）
+        """
+        # 统一转换为小写进行比较
+        domain_lower = domain.lower()
+        
+        # 检查域名列表
+        for blocked_domain in self.config.blocked_domains:
+            blocked_lower = blocked_domain.lower()
+            
+            # 精确匹配：domain == blocked_domain
+            if domain_lower == blocked_lower:
+                print(f"[屏蔽: 精确匹配 {domain} -> {blocked_domain}")
+                return True
+            
+            # 子域名匹配：domain 是 blocked_domain 的子域名
+            # 例如：www.baidu.com 匹配 baidu.com
+            if domain_lower.endswith('.' + blocked_lower):
+                print(f"[屏蔽]: 子域名匹配 {domain} -> {blocked_domain}")
+                return True
+            
+            # 反向检查：blocked_domain 是 domain 的子域名（不太常见，但也支持）
+            # 例如：baidu.com 匹配 www.baidu.com（上面的反向情况）
+            # 这种情况已经被 endswith 处理了
+        
+        # 检查关键词列表
+        for keyword in self.config.blocked_keywords:
+            keyword_lower = keyword.lower()
+            if keyword_lower in domain_lower:
+                print(f"[屏蔽]: 关键词匹配 {domain} 包含 {keyword}")
+                return True
+        
+        return False
+
+    def create_dns_response(self, request_data: bytes, is_blocked: bool = False) -> bytes:
+        """
+        创建DNS响应报文
+        """
+        transaction_id = request_data[0:2]
+        
+        if is_blocked:
+            flags = struct.pack('!H', 0x8183)
+            qdcount = struct.unpack('!H', request_data[4:6])[0]
+            ancount = struct.pack('!H', 0)
+            nscount = struct.pack('!H', 0)
+            arcount = struct.pack('!H', 0)
+            
+            question = request_data[12:]
+            
+            return transaction_id + flags + struct.pack('!H', qdcount) + ancount + nscount + arcount + question
+        else:
+            return self.forward_dns_request(request_data)
+
+    def forward_dns_request(self, data: bytes) -> bytes:
+        """
+        将DNS请求转发到上游DNS服务器
+        """
+        upstream_dns = self.config.upstream_dns
+        upstream_port = 53
+        
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.settimeout(self.config.timeout)
+            
+            sock.sendto(data, (upstream_dns, upstream_port))
+            response, _ = sock.recvfrom(512)
+            sock.close()
+            
+            return response
+        except Exception as e:
+            return self.create_error_response(data)
+
+    def create_error_response(self, request_data: bytes) -> bytes:
+        """
+        创建错误响应
+        """
+        transaction_id = request_data[0:2]
+        flags = struct.pack('!H', 0x8182)
+        qdcount = struct.unpack('!H', request_data[4:6])[0]
+        ancount = struct.pack('!H', 0)
+        nscount = struct.pack('!H', 0)
+        arcount = struct.pack('!H', 0)
+        
+        question = request_data[12:]
+        
+        return transaction_id + flags + struct.pack('!H', qdcount) + ancount + nscount + arcount + question
+
+    def handle_request(self, data: bytes, addr: tuple) -> bytes:
+        """
+        处理DNS请求
+        """
+        self.stats['queries'] += 1
+        
+        try:
+            domain, qtype = self.parse_dns_query(data)
+            
+            if self.should_block(domain):
+                self.stats['blocked'] += 1
+                return self.create_dns_response(data, is_blocked=True)
+            else:
+                return self.create_dns_response(data, is_blocked=False)
+        except Exception as e:
+            return self.create_error_response(data)
+
+    def start(self):
+        """
+        启动DNS服务器
+        """
+        if self.running:
+            return
+        
+        self.running = True
+        self.server_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.server_socket.bind(('0.0.0.0', self.port))
+        self.server_socket.settimeout(1.0)
+        
+        print(f"DNS服务器已启动，监听端口 {self.port}")
+        
+        while self.running:
+            try:
+                data, addr = self.server_socket.recvfrom(512)
+                response = self.handle_request(data, addr)
+                self.server_socket.sendto(response, addr)
+            except socket.timeout:
+                continue
+            except Exception as e:
+                if self.running:
+                    print(f"DNS服务器错误: {e}")
+        
+        self.server_socket.close()
+        print("DNS服务器已停止")
+
+    def stop(self):
+        """
+        停止DNS服务器
+        """
+        self.running = False
+
+    def get_stats(self) -> Dict:
+        """
+        获取服务器统计信息
+        """
+        return {
+            'status': 'running' if self.running else 'stopped',
+            'port': self.port,
+            'queries': self.stats['queries'],
+            'blocked': self.stats['blocked'],
+            'upstream_dns': self.config.upstream_dns
+        }

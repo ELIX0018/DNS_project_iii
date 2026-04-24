@@ -1,0 +1,20 @@
+{
+    "blocked_domains": [
+        "doubleclick.net",
+        "googlesyndication.com",
+        "google-analytics.com",
+        "ads.google.com"
+    ],
+    "blocked_keywords": [
+        "ads",
+        "ad.",
+        "banner",
+        "track",
+        "analytics",
+        "pixel"
+    ],
+    "blocked_ips": [],
+    "upstream_dns": "8.8.8.8",
+    "timeout": 5.0,
+    "port": 53
+}
