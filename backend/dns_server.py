@@ -1,8 +1,73 @@
 import socket
 import struct
 import threading
+import time
+from collections import defaultdict, deque
 from typing import List, Dict, Tuple
 from config import FilterConfig
+
+
+class RequestLog:
+    def __init__(self, max_age_seconds: int = 86400):
+        self.max_age_seconds = max_age_seconds
+        self.requests = deque()
+        self._lock = threading.Lock()
+    
+    def add_request(self, domain: str, timestamp: float = None):
+        if timestamp is None:
+            timestamp = time.time()
+        with self._lock:
+            self.requests.append({
+                'domain': domain,
+                'timestamp': timestamp
+            })
+            self._cleanup_old_records()
+    
+    def _cleanup_old_records(self):
+        current_time = time.time()
+        while self.requests and (current_time - self.requests[0]['timestamp']) > self.max_age_seconds:
+            self.requests.popleft()
+    
+    def get_stats_by_time(self, seconds: int) -> Dict:
+        current_time = time.time()
+        cutoff_time = current_time - seconds
+        count = 0
+        
+        with self._lock:
+            self._cleanup_old_records()
+            for req in self.requests:
+                if req['timestamp'] >= cutoff_time:
+                    count += 1
+        
+        return {
+            'time_range_seconds': seconds,
+            'count': count
+        }
+    
+    def get_domain_stats(self, seconds: int = 86400) -> List[Dict]:
+        current_time = time.time()
+        cutoff_time = current_time - seconds
+        domain_counts = defaultdict(int)
+        
+        with self._lock:
+            self._cleanup_old_records()
+            for req in self.requests:
+                if req['timestamp'] >= cutoff_time:
+                    main_domain = self._extract_main_domain(req['domain'])
+                    domain_counts[main_domain] += 1
+        
+        result = [
+            {'domain': domain, 'count': count}
+            for domain, count in domain_counts.items()
+        ]
+        result.sort(key=lambda x: x['count'], reverse=True)
+        return result
+    
+    def _extract_main_domain(self, domain: str) -> str:
+        parts = domain.lower().split('.')
+        if len(parts) >= 2:
+            return '.'.join(parts[-2:])
+        return domain.lower()
 
 
 class DNSServer:
@@ -12,6 +77,7 @@ class DNSServer:
         self.running = False
         self.server_socket = None
         self.stats = {'queries': 0, 'blocked': 0}
+        self.request_log = RequestLog(max_age_seconds=86400)
 
     def parse_dns_query(self, data: bytes) -> Tuple[str, int]:
         """
@@ -138,6 +204,8 @@ class DNSServer:
         try:
             domain, qtype = self.parse_dns_query(data)
             
+            self.request_log.add_request(domain)
+            
             if self.should_block(domain):
                 self.stats['blocked'] += 1
                 return self.create_dns_response(data, is_blocked=True)
@@ -192,3 +260,23 @@ class DNSServer:
             'blocked': self.stats['blocked'],
             'upstream_dns': self.config.upstream_dns
         }
+    
+    def get_time_based_stats(self) -> Dict:
+        """
+        获取按时间维度的统计信息
+        """
+        one_minute = 60
+        one_hour = 60 * 60
+        one_day = 24 * 60 * 60
+        
+        return {
+            'last_minute': self.request_log.get_stats_by_time(one_minute),
+            'last_hour': self.request_log.get_stats_by_time(one_hour),
+            'last_day': self.request_log.get_stats_by_time(one_day)
+        }
+    
+    def get_domain_based_stats(self, seconds: int = 86400) -> List[Dict]:
+        """
+        获取按域名维度的统计信息
+        """
+        return self.request_log.get_domain_stats(seconds)
