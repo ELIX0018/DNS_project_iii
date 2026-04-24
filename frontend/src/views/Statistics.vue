@@ -106,8 +106,10 @@
             <div class="bar-wrapper">
               <div 
                 class="bar" 
-                :style="{ width: getBarWidth(item.count) + '%' }"
-                :style="{ background: getBarColor(index) }"
+                :style="{ 
+                  width: getBarWidth(item.count) + '%', 
+                  background: getBarColor(index) 
+                }"
               ></div>
             </div>
           </div>
