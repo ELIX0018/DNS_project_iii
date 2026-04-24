@@ -218,6 +218,29 @@ def stop_server():
         return jsonify({'error': 'DNS服务器未运行'}), 400
 
 
+@app.route('/api/stats/time', methods=['GET'])
+def get_time_stats():
+    """
+    获取按时间维度的统计信息
+    """
+    time_stats = dns_server.get_time_based_stats()
+    return jsonify(time_stats)
+
+
+@app.route('/api/stats/domains', methods=['GET'])
+def get_domain_stats():
+    """
+    获取按域名维度的统计信息
+    可选参数：seconds - 统计时间范围，默认为86400秒（1天）
+    """
+    seconds = request.args.get('seconds', default=86400, type=int)
+    domain_stats = dns_server.get_domain_based_stats(seconds)
+    return jsonify({
+        'domains': domain_stats,
+        'time_range_seconds': seconds
+    })
+
+
 @app.route('/api/reset', methods=['POST'])
 def reset_config():
     """
