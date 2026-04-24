@@ -10,64 +10,91 @@ from config import FilterConfig
 class RequestLog:
     def __init__(self, max_age_seconds: int = 86400):
         self.max_age_seconds = max_age_seconds
-        self.requests = deque()
-        self._lock = threading.Lock()
+        self.requests = []
+        self._lock = threading.RLock()
     
     def add_request(self, domain: str, timestamp: float = None):
         if timestamp is None:
             timestamp = time.time()
-        with self._lock:
-            self.requests.append({
-                'domain': domain,
-                'timestamp': timestamp
-            })
-            self._cleanup_old_records()
+        try:
+            with self._lock:
+                self.requests.append({
+                    'domain': domain,
+                    'timestamp': timestamp
+                })
+                if len(self.requests) > 100000:
+                    self.requests = self.requests[-50000:]
+        except Exception as e:
+            print(f"添加请求日志失败: {e}")
     
     def _cleanup_old_records(self):
-        current_time = time.time()
-        while self.requests and (current_time - self.requests[0]['timestamp']) > self.max_age_seconds:
-            self.requests.popleft()
+        try:
+            current_time = time.time()
+            cutoff_time = current_time - self.max_age_seconds
+            self.requests = [
+                req for req in self.requests 
+                if req['timestamp'] >= cutoff_time
+            ]
+        except Exception as e:
+            print(f"清理旧记录失败: {e}")
     
     def get_stats_by_time(self, seconds: int) -> Dict:
-        current_time = time.time()
-        cutoff_time = current_time - seconds
-        count = 0
-        
-        with self._lock:
-            self._cleanup_old_records()
-            for req in self.requests:
-                if req['timestamp'] >= cutoff_time:
-                    count += 1
-        
-        return {
-            'time_range_seconds': seconds,
-            'count': count
-        }
+        try:
+            current_time = time.time()
+            cutoff_time = current_time - seconds
+            count = 0
+            
+            with self._lock:
+                self._cleanup_old_records()
+                for req in self.requests:
+                    if req['timestamp'] >= cutoff_time:
+                        count += 1
+            
+            return {
+                'time_range_seconds': seconds,
+                'count': count
+            }
+        except Exception as e:
+            print(f"获取时间统计失败: {e}")
+            return {
+                'time_range_seconds': seconds,
+                'count': 0
+            }
     
     def get_domain_stats(self, seconds: int = 86400) -> List[Dict]:
-        current_time = time.time()
-        cutoff_time = current_time - seconds
-        domain_counts = defaultdict(int)
-        
-        with self._lock:
-            self._cleanup_old_records()
-            for req in self.requests:
-                if req['timestamp'] >= cutoff_time:
-                    main_domain = self._extract_main_domain(req['domain'])
-                    domain_counts[main_domain] += 1
-        
-        result = [
-            {'domain': domain, 'count': count}
-            for domain, count in domain_counts.items()
-        ]
-        result.sort(key=lambda x: x['count'], reverse=True)
-        return result
+        try:
+            current_time = time.time()
+            cutoff_time = current_time - seconds
+            domain_counts = defaultdict(int)
+            
+            with self._lock:
+                self._cleanup_old_records()
+                for req in self.requests:
+                    if req['timestamp'] >= cutoff_time:
+                        main_domain = self._extract_main_domain(req['domain'])
+                        domain_counts[main_domain] += 1
+            
+            result = [
+                {'domain': domain, 'count': count}
+                for domain, count in domain_counts.items()
+            ]
+            result.sort(key=lambda x: x['count'], reverse=True)
+            return result
+        except Exception as e:
+            print(f"获取域名统计失败: {e}")
+            return []
     
     def _extract_main_domain(self, domain: str) -> str:
-        parts = domain.lower().split('.')
-        if len(parts) >= 2:
-            return '.'.join(parts[-2:])
-        return domain.lower()
+        try:
+            if not domain or domain == 'unknown_domain' or domain == 'unknown':
+                return 'other'
+            parts = domain.lower().split('.')
+            if len(parts) >= 2:
+                return '.'.join(parts[-2:])
+            return domain.lower()
+        except Exception as e:
+            print(f"提取主域名失败: {e}")
+            return 'other'
 
 
 class DNSServer:
@@ -83,26 +110,39 @@ class DNSServer:
         """
         解析DNS查询报文，返回查询的域名和类型
         """
-        transaction_id = data[0:2]
-        flags = data[2:4]
-        
-        pos = 12
-        qname = b''
-        while True:
-            length = data[pos]
-            if length == 0:
+        try:
+            transaction_id = data[0:2]
+            flags = data[2:4]
+            
+            pos = 12
+            qname = b''
+            while True:
+                if pos >= len(data):
+                    break
+                length = data[pos]
+                if length == 0:
+                    pos += 1
+                    break
                 pos += 1
-                break
-            pos += 1
-            qname += data[pos:pos+length] + b'.'
-            pos += length
-        
-        qtype = struct.unpack('!H', data[pos:pos+2])[0]
-        pos += 2
-        qclass = struct.unpack('!H', data[pos:pos+2])[0]
-        
-        domain = qname.decode('utf-8').rstrip('.')
-        return domain, qtype
+                if pos + length > len(data):
+                    break
+                qname += data[pos:pos+length] + b'.'
+                pos += length
+            
+            qtype = 1
+            try:
+                if pos + 2 <= len(data):
+                    qtype = struct.unpack('!H', data[pos:pos+2])[0]
+            except:
+                pass
+            
+            domain = qname.decode('utf-8', errors='replace').rstrip('.')
+            if not domain:
+                domain = 'unknown'
+            return domain, qtype
+        except Exception as e:
+            print(f"解析DNS查询失败: {e}")
+            return 'unknown', 1
 
     def should_block(self, domain: str) -> bool:
         """
@@ -204,7 +244,10 @@ class DNSServer:
         try:
             domain, qtype = self.parse_dns_query(data)
             
-            self.request_log.add_request(domain)
+            try:
+                self.request_log.add_request(domain)
+            except Exception as log_error:
+                print(f"记录请求日志失败: {log_error}")
             
             if self.should_block(domain):
                 self.stats['blocked'] += 1
@@ -212,6 +255,10 @@ class DNSServer:
             else:
                 return self.create_dns_response(data, is_blocked=False)
         except Exception as e:
+            try:
+                self.request_log.add_request("unknown_domain")
+            except Exception as log_error:
+                pass
             return self.create_error_response(data)
 
     def start(self):
